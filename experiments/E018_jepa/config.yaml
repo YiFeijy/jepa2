@@ -1,0 +1,15 @@
+seed: 11
+batch_size: 16
+mask_count: 489
+steps: 4000
+save_steps: [500, 1000, 2000, 4000]
+ema: 0.996
+lr: 0.0003
+epochs: 100
+patience: 15
+budget: 800
+
+release: runs/E013_dataset/all_20261220_235444_336242
+manifest_sha256: 90b25cab93d3d43af2e648cd302c0e035c461e1a2ce7b0c7e2907b4e145ac17e
+plan: runs/E016_lincs_budget/plan_20261222_011852_708205/completed.json
+plan_sha256: bce7040db27d1a4d12021211b9a946f8996603da5b957ee7c28d6edebdd30c8b
