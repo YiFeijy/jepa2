@@ -9,6 +9,12 @@ epochs: 100
 patience: 15
 budget: 800
 
+# 每个样本独立决定是否隐藏整个结构、整个剂量。两者均为 0 时沿用原版。
+variant: masked
+variants:
+  baseline: {drug_mask_prob: 0.0, dose_mask_prob: 0.0}
+  masked:   {drug_mask_prob: 0.25, dose_mask_prob: 0.25}
+
 release: runs/E013_dataset/all_20261220_235444_336242
 manifest_sha256: 90b25cab93d3d43af2e648cd302c0e035c461e1a2ce7b0c7e2907b4e145ac17e
 plan: runs/E016_lincs_budget/plan_20261222_011852_708205/completed.json

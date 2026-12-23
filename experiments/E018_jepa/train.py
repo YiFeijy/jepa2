@@ -13,6 +13,37 @@ import torch.nn.functional as F
 import yaml
 
 
+def condition_masks(batch_size, cfg, rng, device):
+    draws = torch.rand(2, batch_size, generator=rng, device=device)
+    return draws[0] < cfg["drug_mask_prob"], draws[1] < cfg["dose_mask_prob"]
+
+
+def pretrain_loss(student, teacher, predictor, fp, dose, y, visible, hidden, all_ids, masks):
+    context = student(fp, dose, y, visible, masks)
+    pred = predictor(context, hidden)
+    with torch.no_grad():
+        if masks is None:
+            # 原版教师仅编码完整表达。
+            full = teacher.layers(teacher.genes(y, all_ids))
+            target = F.layer_norm(full, (128,))[:, hidden]
+            conditions = None
+        else:
+            # 完整教师的前四个位置是 FiLM 条件，其后才是 978 个基因。
+            full = F.layer_norm(teacher(fp, dose, y, all_ids), (128,))
+            conditions = full[:, :4]
+            target = full[:, 4:][:, hidden]
+
+    gene_loss = F.smooth_l1_loss(pred[:, :len(hidden)], target)
+    if masks is None:
+        return gene_loss, gene_loss.new_zeros(())
+
+    # 只对缺少结构或剂量的样本计算条件误差，整批都可见时该项为零。
+    masked = masks[0] | masks[1]
+    error = F.smooth_l1_loss(pred[:, len(hidden):], conditions, reduction="none")
+    condition_loss = (error.mean(dim=(1, 2)) * masked).sum() / masked.sum().clamp_min(1)
+    return gene_loss, condition_loss
+
+
 def pretrain(data, cfg, device, run, artifacts):
     from data import pretrain_batches
     from model import Encoder, Predictor
@@ -20,7 +51,9 @@ def pretrain(data, cfg, device, run, artifacts):
     info("[预训练] 初始化学生、EMA 教师和预测器")
     student = Encoder().to(device)
     teacher = copy.deepcopy(student).requires_grad_(False).eval()
-    predictor = Predictor().to(device)
+    use_masks = cfg["drug_mask_prob"] > 0 or cfg["dose_mask_prob"] > 0
+    predictor = Predictor(predict_conditions=use_masks).to(device)
+    mask_rng = torch.Generator(device=device).manual_seed(cfg["seed"] + 1)
     params = list(student.parameters()) + list(predictor.parameters())
     optimizer = torch.optim.AdamW(params, lr=cfg["lr"])
     rng = np.random.default_rng(cfg["seed"])
@@ -33,16 +66,10 @@ def pretrain(data, cfg, device, run, artifacts):
         ids = torch.randperm(978, device=device)
         hidden, visible = ids[:cfg["mask_count"]], ids[cfg["mask_count"]:]
 
-        # 学生看条件和部分表达，预测被遮挡基因的表征。
-        context = student(fp, dose, y, visible)              # [B, 493, 128]
-        pred = predictor(context, hidden)                    # [B, 489, 128]
-
-        # 教师只读完整表达。先编码全部基因，再按相同的隐藏编号取目标。
-        with torch.no_grad():
-            full = teacher.layers(teacher.genes(y, all_ids))
-            target = F.layer_norm(full, (128,))[:, hidden]
-
-        loss = F.smooth_l1_loss(pred, target)
+        masks = condition_masks(len(fp), cfg, mask_rng, device) if use_masks else None
+        gene_loss, condition_loss = pretrain_loss(
+            student, teacher, predictor, fp, dose, y, visible, hidden, all_ids, masks)
+        loss = gene_loss + condition_loss
         optimizer.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
@@ -55,7 +82,8 @@ def pretrain(data, cfg, device, run, artifacts):
 
         losses.append(loss.item())
         if step in (1, cfg["steps"]) or step % 100 == 0:
-            info("[预训练] step=%d/%d  loss=%.5f", step, cfg["steps"], losses[-1])
+            info("[预训练] step=%d/%d  loss=%.5f  基因=%.5f  条件=%.5f",
+                 step, cfg["steps"], losses[-1], gene_loss.item(), condition_loss.item())
         if step in cfg["save_steps"] or step == cfg["steps"]:
             name = f"ema_{step}"
             artifacts[name] = run.save_checkpoint(teacher.state_dict(), name + ".pt")
@@ -131,6 +159,8 @@ def fit(run, root, platform):
     cfg = run.config
     torch.manual_seed(cfg["seed"])
     device = torch.device(cfg["device"])
+    info("[配置] %s  结构遮盖率=%g  剂量遮盖率=%g",
+         cfg["variant"], cfg["drug_mask_prob"], cfg["dose_mask_prob"])
     info("[配置] device=%s  seed=%d  batch=%d  mask=%d/978  steps=%d  epochs=%d  lr=%g",
          device, cfg["seed"], cfg["batch_size"], cfg["mask_count"], cfg["steps"], cfg["epochs"], cfg["lr"])
     pre, train, val, genes = load_data(root, cfg, platform)
@@ -158,6 +188,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--smoke", action="store_true", help="只跑 2 步预训练和 1 轮微调")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--variant", help="选择 config.yaml 中的对照组")
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     root = here.parents[1]
@@ -165,6 +196,14 @@ if __name__ == "__main__":
     from core import record
 
     cfg = yaml.safe_load((here / "config.yaml").read_text())
+    variants = cfg.pop("variants")
+    cfg["variant"] = args.variant or cfg["variant"]
+    if cfg["variant"] not in variants:
+        parser.error(f"可选对照组为 {list(variants)}")
+    cfg.update(variants[cfg["variant"]])
+    for key in ("drug_mask_prob", "dose_mask_prob"):
+        if not 0 <= cfg[key] <= 1:
+            parser.error(f"{key} 必须介于 0 和 1 之间")
     cfg["device"] = args.device
     if args.smoke:
         cfg.update(steps=2, epochs=1)
